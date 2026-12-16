@@ -1,0 +1,227 @@
+// SteamAchievementSync — sends achievements earned on this device to Steam.
+//
+// Off by default (Settings → "Sync achievements to Steam"), Steam accounts
+// only. The game records each unlock in shared.dat (see SharedDataFile), and
+// nothing here touches the game: after a session, the launcher compares that
+// file with the account's Steam stats and sets whatever Steam is missing. So
+// it also catches up achievements earned before it was switched on.
+//
+// How Steam stores them: achievements are bits in "bit field" stats. The
+// schema in ClientGetUserStatsResponse names each one, and JavaSteam's
+// getExpandedAchievements() numbers it block*100 + bit. Setting one means
+// sending ClientStoreUserStats2 with the block's whole new value, against the
+// crc_stats of the stats we read -- Steam answers stats_out_of_date if they
+// changed in between, and we read again and retry once.
+//
+// Stock JavaSteam reads stats but has no call to store them, so the store
+// message is sent raw through its ClientMsgProtobuf/ClientMsgHandler API.
+// (The SilksongAndroid-Achievements fork by OmegaUwUr solves the same problem
+// by swapping in a patched JavaSteam; the bit layout and the retry follow its
+// AchievementService, MIT-licensed.)
+//
+// What it will not do:
+//   * clear or re-lock anything: it only ever ORs bits in;
+//   * send a name Steam's schema does not have (shared.dat has other flags);
+//   * set unlock times: shared.dat has none, and ClientStoreUserStats2 has no
+//     field for one. Steam stamps each with the moment it accepts the store;
+//   * announce the game as playing, which could sign out another device that
+//     is playing on the same account.
+
+package dev.silksong.launcher
+
+import android.content.Context
+import `in`.dragonbra.javasteam.base.ClientMsgProtobuf
+import `in`.dragonbra.javasteam.base.IPacketMsg
+import `in`.dragonbra.javasteam.enums.EMsg
+import `in`.dragonbra.javasteam.enums.EResult
+import `in`.dragonbra.javasteam.protobufs.steamclient.SteammessagesClientserverUserstats.CMsgClientStoreUserStats2
+import `in`.dragonbra.javasteam.protobufs.steamclient.SteammessagesClientserverUserstats.CMsgClientStoreUserStatsResponse
+import `in`.dragonbra.javasteam.steam.handlers.ClientMsgHandler
+import `in`.dragonbra.javasteam.steam.handlers.steamuserstats.SteamUserStats
+import `in`.dragonbra.javasteam.steam.handlers.steamuserstats.callback.UserStatsCallback
+import `in`.dragonbra.javasteam.types.SteamID
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+
+object SteamAchievementSync {
+
+    private const val APP_ID = CloudSync.APP_ID
+    private const val TIMEOUT_SECONDS = 30L
+    private const val PREFS = "steam_achievement_sync"
+
+    sealed class Outcome {
+        /** Steam already has every achievement earned here. */
+        data class UpToDate(val earnedHere: Int, val onSteam: Int) : Outcome()
+        /** Steam accepted these, and reading back confirmed them. */
+        data class Sent(val names: List<String>) : Outcome()
+    }
+
+    /** Achievements recorded on this device, by API name. */
+    fun earnedHere(context: Context): Set<String> = SharedDataFile.setKeys(SaveDir.of(context))
+
+    /**
+     * Whether there is anything to do: something earned here that was not
+     * yet confirmed on Steam for [accountName]. Reads one small file, no
+     * network, so it can run on every return to the launcher.
+     */
+    fun needsSync(context: Context, accountName: String): Boolean {
+        val confirmed = confirmed(context, accountName)
+        return earnedHere(context).any { it !in confirmed }
+    }
+
+    /** Signs in and syncs. Blocking network work: not on the main thread. */
+    fun run(context: Context, credentials: TokenStore.Credentials): Outcome {
+        val earned = earnedHere(context)
+        LauncherLog.log("Achievements: ${earned.size} earned on this device")
+        if (earned.isEmpty()) return Outcome.UpToDate(0, 0)
+
+        SteamSession().use { session ->
+            val store = StoreHandler()
+            session.steamClient.addHandler(store)
+            session.logOn(credentials)
+            val steamId = session.steamClient.steamID ?: throw IllegalStateException("no SteamID after logon")
+            val userStats = session.steamClient.getHandler(SteamUserStats::class.java)
+                ?: throw IllegalStateException("SteamUserStats handler missing")
+
+            for (attempt in 1..2) {
+                val stats = fetch(userStats, steamId)
+                val schema = Schema(stats)
+                val known = earned.filter { it in schema.location }
+                val missing = known.filter { it !in schema.unlocked }.sorted()
+                val unknown = earned - schema.location.keys
+                if (unknown.isNotEmpty() && attempt == 1) {
+                    LauncherLog.log("Achievements: not in Steam's list, ignored: ${unknown.sorted().joinToString()}")
+                }
+                if (missing.isEmpty()) {
+                    remember(context, credentials.accountName, known)
+                    LauncherLog.log("Achievements: Steam already has all ${known.size} (${schema.unlocked.size} unlocked on Steam)")
+                    return Outcome.UpToDate(known.size, schema.unlocked.size)
+                }
+
+                val blocks = schema.currentBlocks()
+                val changed = sortedSetOf<Int>()
+                for (name in missing) {
+                    val (block, bit) = schema.location.getValue(name)
+                    blocks[block] = (blocks[block] ?: 0) or (1 shl bit)
+                    changed.add(block)
+                }
+                LauncherLog.log("Achievements: sending ${missing.size} to Steam: ${missing.joinToString()}")
+                val reply = store.store(steamId, stats.crcStats, changed.associateWith { blocks.getValue(it) })
+                val result = EResult.from(reply.eresult)
+
+                if (result == EResult.OK && !reply.statsOutOfDate && reply.statsFailedValidationCount == 0) {
+                    // Trust what Steam reads back, not the reply alone.
+                    val after = Schema(fetch(userStats, steamId))
+                    val landed = missing.filter { it in after.unlocked }
+                    remember(context, credentials.accountName, known.filter { it in after.unlocked })
+                    if (landed.size != missing.size) {
+                        throw IllegalStateException(
+                            "Steam accepted the update but does not show: ${(missing - landed.toSet()).joinToString()}"
+                        )
+                    }
+                    LauncherLog.log("Achievements: Steam confirmed ${landed.size}")
+                    return Outcome.Sent(landed)
+                }
+                for (f in reply.statsFailedValidationList) {
+                    LauncherLog.log("Achievements: Steam rejected stat ${f.statId} (kept ${f.revertedStatValue})")
+                }
+                if (!reply.statsOutOfDate || attempt == 2) {
+                    throw IllegalStateException("Steam did not accept the update: $result")
+                }
+                LauncherLog.log("Achievements: Steam stats changed meanwhile; reading again")
+            }
+        }
+        throw IllegalStateException("unreachable")
+    }
+
+    private fun fetch(userStats: SteamUserStats, steamId: SteamID): UserStatsCallback {
+        val cb = userStats.getUserStats(APP_ID, steamId).toFuture().get(TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        if (cb.result != EResult.OK) throw IllegalStateException("reading Steam stats failed: ${cb.result}")
+        return cb
+    }
+
+    /** What the stats reply says: where each achievement lives, and which are set. */
+    private class Schema(private val stats: UserStatsCallback) {
+        val location = HashMap<String, Pair<Int, Int>>()
+        val unlocked = HashSet<String>()
+
+        init {
+            for (a in stats.getExpandedAchievements()) {
+                val name = a.name?.takeIf { it.isNotBlank() } ?: continue
+                val block = a.achievementId / 100
+                val bit = a.achievementId % 100
+                if (block <= 0 || bit !in 0..31) continue
+                location[name] = block to bit
+                if (a.isUnlocked) unlocked.add(name)
+            }
+        }
+
+        /** Each achievement block's current value, from its stat and its unlock times. */
+        fun currentBlocks(): MutableMap<Int, Int> {
+            val out = HashMap<Int, Int>()
+            for (b in stats.achievementBlocks) {
+                var mask = 0
+                b.unlockTime.take(32).forEachIndexed { i, t -> if (t != 0) mask = mask or (1 shl i) }
+                out[b.achievementId] = mask
+            }
+            for (s in stats.stats) out[s.statId]?.let { out[s.statId] = it or s.statValue }
+            return out
+        }
+    }
+
+    /**
+     * Sends ClientStoreUserStats2 and waits for its reply. A handler so that
+     * the reply, which arrives on JavaSteam's network thread like any other
+     * message, can be picked out of the stream.
+     */
+    private class StoreHandler : ClientMsgHandler() {
+        private val waiting = AtomicReference<CompletableFuture<CMsgClientStoreUserStatsResponse>?>(null)
+
+        override fun handleMsg(packetMsg: IPacketMsg) {
+            if (packetMsg.msgType != EMsg.ClientStoreUserStatsResponse) return
+            val msg = ClientMsgProtobuf<CMsgClientStoreUserStatsResponse.Builder>(
+                CMsgClientStoreUserStatsResponse::class.java, packetMsg,
+            )
+            waiting.getAndSet(null)?.complete(msg.body.build())
+        }
+
+        fun store(steamId: SteamID, crcStats: Int, blocks: Map<Int, Int>): CMsgClientStoreUserStatsResponse {
+            val reply = CompletableFuture<CMsgClientStoreUserStatsResponse>()
+            waiting.set(reply)
+            val msg = ClientMsgProtobuf<CMsgClientStoreUserStats2.Builder>(
+                CMsgClientStoreUserStats2::class.java, EMsg.ClientStoreUserStats2,
+            )
+            msg.sourceJobID = client.getNextJobID()
+            msg.body
+                .setGameId(APP_ID.toLong())
+                .setSettorSteamId(steamId.convertToUInt64())
+                .setSetteeSteamId(steamId.convertToUInt64())
+                .setCrcStats(crcStats)
+                .setExplicitReset(false)
+            for ((block, value) in blocks) {
+                msg.body.addStats(CMsgClientStoreUserStats2.Stats.newBuilder().setStatId(block).setStatValue(value))
+            }
+            client.send(msg)
+            return try {
+                reply.get(TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            } finally {
+                waiting.compareAndSet(reply, null)
+            }
+        }
+    }
+
+    // ── what Steam has confirmed, per account ──────────────────────────
+
+    private fun key(accountName: String) = "confirmed_" + accountName.lowercase()
+
+    private fun confirmed(context: Context, accountName: String): Set<String> =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getStringSet(key(accountName), null).orEmpty()
+
+    private fun remember(context: Context, accountName: String, names: Collection<String>) {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val merged = HashSet(prefs.getStringSet(key(accountName), null).orEmpty()).apply { addAll(names) }
+        prefs.edit().putStringSet(key(accountName), merged).apply()
+    }
+}

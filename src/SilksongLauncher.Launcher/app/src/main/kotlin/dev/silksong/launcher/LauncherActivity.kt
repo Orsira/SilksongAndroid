@@ -178,6 +178,10 @@ class LauncherActivity : Activity() {
         if (returningFromGame) {
             returningFromGame = false
             maybeAutoPush()
+        } else {
+            // Achievements alone: e.g. the setting was just switched on and
+            // there is a backlog, or a sync after the last game failed.
+            maybeSyncAchievements()
         }
     }
 
@@ -364,9 +368,46 @@ class LauncherActivity : Activity() {
      */
     private fun maybeAutoPush() {
         val c = account ?: return
-        if (!settings.autoPush) return
+        val achievements = wantsAchievementSync(c)
+        if (!settings.autoPush) {
+            if (achievements) runCloudJob { achievementSyncFlow(c) }
+            return
+        }
         LauncherLog.log("Auto-push: starting (returned from game, settings enabled)")
-        runCloudJob(spinPush, btnPush, R.string.action_push_saves_busy) { pushFlow(c) }
+        // One job, so the achievement sync does not get turned away by the
+        // reentrancy guard while the push is still running.
+        runCloudJob(spinPush, btnPush, R.string.action_push_saves_busy) {
+            pushFlow(c)
+            if (achievements) achievementSyncFlow(c)
+        }
+    }
+
+    // ── Steam achievements (Settings → Sync achievements to Steam) ─────
+
+    /** On, signed in to Steam, and something earned here is not confirmed on Steam yet. */
+    private fun wantsAchievementSync(c: CloudAccount): Boolean =
+        settings.steamAchievementSync && c is CloudAccount.Steam &&
+            SteamAchievementSync.needsSync(this, c.credentials.accountName)
+
+    private fun maybeSyncAchievements() {
+        val c = account ?: return
+        if (!wantsAchievementSync(c)) return
+        runCloudJob { achievementSyncFlow(c) }
+    }
+
+    private suspend fun achievementSyncFlow(c: CloudAccount) {
+        if (c !is CloudAccount.Steam) return
+        try {
+            when (val r = withContext(Dispatchers.IO) { SteamAchievementSync.run(this@LauncherActivity, c.credentials) }) {
+                is SteamAchievementSync.Outcome.Sent ->
+                    LauncherLog.log("Achievements: synced ${r.names.size} to Steam")
+                is SteamAchievementSync.Outcome.UpToDate -> Unit
+            }
+        } catch (t: Throwable) {
+            LauncherLog.log("Achievement sync failed: ${t.message ?: t.javaClass.simpleName}")
+            android.util.Log.e("SilksongLauncher.Achievements", "achievement sync failed", t)
+            signInLost(c, t)
+        }
     }
 
     private suspend fun pushFlow(c: CloudAccount) {
