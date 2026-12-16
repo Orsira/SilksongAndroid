@@ -7,8 +7,8 @@
 // it also catches up achievements earned before it was switched on.
 //
 // How Steam stores them: achievements are bits in "bit field" stats. The
-// schema in ClientGetUserStatsResponse names each one, and JavaSteam's
-// getExpandedAchievements() numbers it block*100 + bit. Setting one means
+// schema in ClientGetUserStatsResponse names each one and gives its block
+// (a stat id) and bit (see Schema). Setting one means
 // sending ClientStoreUserStats2 with the block's whole new value, against the
 // crc_stats of the stats we read -- Steam answers stats_out_of_date if they
 // changed in between, and we read again and retry once.
@@ -145,14 +145,26 @@ object SteamAchievementSync {
         val location = HashMap<String, Pair<Int, Int>>()
         val unlocked = HashSet<String>()
 
+        // Straight from the schema, not getExpandedAchievements(): that walks
+        // only the blocks the account already has unlocks in, so for an
+        // account with none on Steam it lists nothing at all. The schema is
+        //   stats/<statId>/bits/<n>/{bit, name}
+        // and an achievement is set if its block's unlock time for that bit
+        // is non-zero, or its stat value has the bit.
         init {
-            for (a in stats.getExpandedAchievements()) {
-                val name = a.name?.takeIf { it.isNotBlank() } ?: continue
-                val block = a.achievementId / 100
-                val bit = a.achievementId % 100
-                if (block <= 0 || bit !in 0..31) continue
-                location[name] = block to bit
-                if (a.isUnlocked) unlocked.add(name)
+            val unlockTimes = stats.achievementBlocks.associate { it.achievementId to it.unlockTime }
+            val values = stats.stats.associate { it.statId to it.statValue }
+            for (stat in stats.schemaKeyValues["stats"].children) {
+                val block = stat.name?.toIntOrNull() ?: continue
+                if (block <= 0) continue
+                for (b in stat["bits"].children) {
+                    val name = b["name"].asString()?.takeIf { it.isNotBlank() } ?: continue
+                    val bit = b["bit"].asInteger(-1)
+                    if (bit !in 0..31) continue
+                    location[name] = block to bit
+                    val time = unlockTimes[block]?.getOrNull(bit) ?: 0
+                    if (time != 0 || ((values[block] ?: 0) shr bit) and 1 == 1) unlocked.add(name)
+                }
             }
         }
 
