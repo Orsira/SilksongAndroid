@@ -39,6 +39,15 @@ class SettingsStore(context: Context) {
         get() = prefs.getBoolean(KEY_AUTO_PUSH, false)
         set(value) { prefs.edit().putBoolean(KEY_AUTO_PUSH, value).apply() }
 
+    /**
+     * Send achievements earned here to Steam when the launcher comes back
+     * (see SteamAchievementSync). Steam accounts only; launcher-only, so not
+     * exported to the game. Default OFF.
+     */
+    var steamAchievementSync: Boolean
+        get() = prefs.getBoolean(KEY_STEAM_ACHIEVEMENTS, false)
+        set(value) { prefs.edit().putBoolean(KEY_STEAM_ACHIEVEMENTS, value).apply() }
+
     enum class PerfOverlayMode { OFF, MINIMAL, DETAILED }
 
     /**
@@ -190,6 +199,7 @@ class SettingsStore(context: Context) {
         const val KEY_AUTO_LAUNCH = "auto_launch"
         const val KEY_AUTO_PULL = "auto_pull"
         const val KEY_AUTO_PUSH = "auto_push"
+        const val KEY_STEAM_ACHIEVEMENTS = "steam_achievement_sync"
         const val KEY_PERF_OVERLAY = "perf_overlay"
         const val KEY_PERF_OVERLAY_MODE = "perf_overlay_mode"
         const val MODE_MINIMAL = "minimal"

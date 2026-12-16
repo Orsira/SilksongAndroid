@@ -44,6 +44,7 @@ class SettingsActivity : Activity() {
     private lateinit var swAutoLaunch: Switch
     private lateinit var swAutoPull: Switch
     private lateinit var swAutoPush: Switch
+    private lateinit var swSteamAchievements: Switch
     private lateinit var spPerfOverlay: Spinner
     private lateinit var swSkipIntro: Switch
     private lateinit var swDualScreen: Switch
@@ -61,6 +62,7 @@ class SettingsActivity : Activity() {
         swAutoLaunch = findViewById(R.id.sw_auto_launch)
         swAutoPull = findViewById(R.id.sw_auto_pull)
         swAutoPush = findViewById(R.id.sw_auto_push)
+        swSteamAchievements = findViewById(R.id.sw_steam_achievements)
         spPerfOverlay = findViewById(R.id.sp_perf_overlay)
         swSkipIntro = findViewById(R.id.sw_skip_intro)
         swDualScreen = findViewById(R.id.sw_dual_screen)
@@ -73,6 +75,7 @@ class SettingsActivity : Activity() {
         swAutoLaunch.isChecked = settings.autoLaunch
         swAutoPull.isChecked = settings.autoPull
         swAutoPush.isChecked = settings.autoPush
+        swSteamAchievements.isChecked = settings.steamAchievementSync
         spPerfOverlay.adapter = ArrayAdapter.createFromResource(
             this, R.array.settings_perf_overlay_modes, R.layout.settings_spinner_item,
         ).apply { setDropDownViewResource(R.layout.settings_spinner_dropdown_item) }
@@ -101,6 +104,10 @@ class SettingsActivity : Activity() {
         swAutoPush.setOnCheckedChangeListener { _, checked ->
             settings.autoPush = checked
             LauncherLog.log("Settings: auto-push → $checked")
+        }
+        swSteamAchievements.setOnCheckedChangeListener { _, checked ->
+            settings.steamAchievementSync = checked
+            LauncherLog.log("Settings: sync achievements to Steam → $checked")
         }
         spPerfOverlay.setOnItemSelectedListener(object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>, view: View?, position: Int, id: Long) {

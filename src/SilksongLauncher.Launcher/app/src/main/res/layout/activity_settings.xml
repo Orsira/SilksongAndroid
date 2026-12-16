@@ -84,6 +84,25 @@
         android:layout_marginStart="4dp" />
 
     <Switch
+        android:id="@+id/sw_steam_achievements"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="@string/settings_steam_achievements"
+        android:textColor="@color/text_primary"
+        android:textSize="15sp"
+        android:layout_marginTop="4dp"
+        android:layout_marginBottom="2dp" />
+
+    <TextView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="@string/settings_steam_achievements_subtitle"
+        android:textColor="@color/text_dim"
+        android:textSize="12sp"
+        android:layout_marginBottom="16dp"
+        android:layout_marginStart="4dp" />
+
+    <Switch
         android:id="@+id/sw_skip_intro"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"

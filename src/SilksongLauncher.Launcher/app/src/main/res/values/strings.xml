@@ -36,6 +36,8 @@
     <string name="settings_auto_pull_subtitle">Download newer cloud saves right before the game starts.</string>
     <string name="settings_auto_push">Upload cloud saves after playing</string>
     <string name="settings_auto_push_subtitle">Upload changed local saves when you return from the game.</string>
+    <string name="settings_steam_achievements">Sync achievements to Steam</string>
+    <string name="settings_steam_achievements_subtitle">Steam accounts only. When you return from the game, send achievements earned here that your Steam account is missing, including ones earned before you turned this on. Steam shows the sync time as the unlock date, because the game does not record one. Never removes an achievement.</string>
     <string name="settings_perf_overlay">In-game perf overlay</string>
     <string name="settings_perf_overlay_subtitle">Minimal shows FPS. Detailed adds CPU and GPU load, RAM and battery.</string>
     <!-- Order matches SettingsStore.PerfOverlayMode. -->
