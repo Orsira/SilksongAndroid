@@ -87,7 +87,12 @@ object SteamAchievementSync {
                 val stats = steam.fetch(steamId)
                 val schema = Schema(stats)
                 if (schema.location.isEmpty()) {
-                    throw IllegalStateException("Steam sent no achievement list (schema ${stats.schema.size()} bytes)")
+                    val top = stats.schemaKeyValues.let { kv ->
+                        "${kv.name}: " + kv.children.take(6).joinToString { c -> "${c.name}(${c.children.size})" }
+                    }
+                    throw IllegalStateException(
+                        "no achievements found in Steam's list (${stats.schema.size()} bytes; $top)"
+                    )
                 }
                 if (attempt == 1) {
                     LauncherLog.log("Achievements: Steam lists ${schema.location.size}, ${schema.unlocked.size} unlocked on this account")
@@ -148,7 +153,7 @@ object SteamAchievementSync {
         // Straight from the schema, not getExpandedAchievements(): that walks
         // only the blocks the account already has unlocks in, so for an
         // account with none on Steam it lists nothing at all. The schema is
-        //   stats/<statId>/bits/<n>/{bit, name}
+        //   stats/<statId>/bits/<bit>/name
         // and an achievement is set if its block's unlock time for that bit
         // is non-zero, or its stat value has the bit.
         init {
@@ -159,7 +164,9 @@ object SteamAchievementSync {
                 if (block <= 0) continue
                 for (b in stat["bits"].children) {
                     val name = b["name"].asString()?.takeIf { it.isNotBlank() } ?: continue
-                    val bit = b["bit"].asInteger(-1)
+                    // Silksong's schema gives the bit only as the entry's
+                    // key; a "bit" field, where present, says the same.
+                    val bit = b["bit"].asInteger(-1).takeIf { it >= 0 } ?: b.name?.toIntOrNull() ?: continue
                     if (bit !in 0..31) continue
                     location[name] = block to bit
                     val time = unlockTimes[block]?.getOrNull(bit) ?: 0
