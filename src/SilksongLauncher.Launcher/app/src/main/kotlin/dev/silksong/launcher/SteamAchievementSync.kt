@@ -13,8 +13,9 @@
 // crc_stats of the stats we read -- Steam answers stats_out_of_date if they
 // changed in between, and we read again and retry once.
 //
-// Stock JavaSteam reads stats but has no call to store them, so the store
-// message is sent raw through its ClientMsgProtobuf/ClientMsgHandler API.
+// Stock JavaSteam has no call to store stats, and its getUserStats() asks
+// without the schema, so both messages are sent raw through its
+// ClientMsgProtobuf/ClientMsgHandler API (see StatsHandler).
 // (The SilksongAndroid-Achievements fork by OmegaUwUr solves the same problem
 // by swapping in a patched JavaSteam; the bit layout and the retry follow its
 // AchievementService, MIT-licensed.)
@@ -37,7 +38,7 @@ import `in`.dragonbra.javasteam.enums.EResult
 import `in`.dragonbra.javasteam.protobufs.steamclient.SteammessagesClientserverUserstats.CMsgClientStoreUserStats2
 import `in`.dragonbra.javasteam.protobufs.steamclient.SteammessagesClientserverUserstats.CMsgClientStoreUserStatsResponse
 import `in`.dragonbra.javasteam.steam.handlers.ClientMsgHandler
-import `in`.dragonbra.javasteam.steam.handlers.steamuserstats.SteamUserStats
+import `in`.dragonbra.javasteam.protobufs.steamclient.SteammessagesClientserverUserstats.CMsgClientGetUserStats
 import `in`.dragonbra.javasteam.steam.handlers.steamuserstats.callback.UserStatsCallback
 import `in`.dragonbra.javasteam.types.SteamID
 import java.util.concurrent.CompletableFuture
@@ -77,16 +78,20 @@ object SteamAchievementSync {
         if (earned.isEmpty()) return Outcome.UpToDate(0, 0)
 
         SteamSession().use { session ->
-            val store = StoreHandler()
-            session.steamClient.addHandler(store)
+            val steam = StatsHandler()
+            session.steamClient.addHandler(steam)
             session.logOn(credentials)
             val steamId = session.steamClient.steamID ?: throw IllegalStateException("no SteamID after logon")
-            val userStats = session.steamClient.getHandler(SteamUserStats::class.java)
-                ?: throw IllegalStateException("SteamUserStats handler missing")
 
             for (attempt in 1..2) {
-                val stats = fetch(userStats, steamId)
+                val stats = steam.fetch(steamId)
                 val schema = Schema(stats)
+                if (schema.location.isEmpty()) {
+                    throw IllegalStateException("Steam sent no achievement list (schema ${stats.schema.size()} bytes)")
+                }
+                if (attempt == 1) {
+                    LauncherLog.log("Achievements: Steam lists ${schema.location.size}, ${schema.unlocked.size} unlocked on this account")
+                }
                 val known = earned.filter { it in schema.location }
                 val missing = known.filter { it !in schema.unlocked }.sorted()
                 val unknown = earned - schema.location.keys
@@ -107,12 +112,12 @@ object SteamAchievementSync {
                     changed.add(block)
                 }
                 LauncherLog.log("Achievements: sending ${missing.size} to Steam: ${missing.joinToString()}")
-                val reply = store.store(steamId, stats.crcStats, changed.associateWith { blocks.getValue(it) })
+                val reply = steam.store(steamId, stats.crcStats, changed.associateWith { blocks.getValue(it) })
                 val result = EResult.from(reply.eresult)
 
                 if (result == EResult.OK && !reply.statsOutOfDate && reply.statsFailedValidationCount == 0) {
                     // Trust what Steam reads back, not the reply alone.
-                    val after = Schema(fetch(userStats, steamId))
+                    val after = Schema(steam.fetch(steamId))
                     val landed = missing.filter { it in after.unlocked }
                     remember(context, credentials.accountName, known.filter { it in after.unlocked })
                     if (landed.size != missing.size) {
@@ -133,12 +138,6 @@ object SteamAchievementSync {
             }
         }
         throw IllegalStateException("unreachable")
-    }
-
-    private fun fetch(userStats: SteamUserStats, steamId: SteamID): UserStatsCallback {
-        val cb = userStats.getUserStats(APP_ID, steamId).toFuture().get(TIMEOUT_SECONDS, TimeUnit.SECONDS)
-        if (cb.result != EResult.OK) throw IllegalStateException("reading Steam stats failed: ${cb.result}")
-        return cb
     }
 
     /** What the stats reply says: where each achievement lives, and which are set. */
@@ -171,19 +170,54 @@ object SteamAchievementSync {
     }
 
     /**
-     * Sends ClientStoreUserStats2 and waits for its reply. A handler so that
-     * the reply, which arrives on JavaSteam's network thread like any other
-     * message, can be picked out of the stream.
+     * Sends the two stats messages and waits for their replies. A handler so
+     * that the replies, which arrive on JavaSteam's network thread like any
+     * other message, can be picked out of the stream.
      */
-    private class StoreHandler : ClientMsgHandler() {
+    private class StatsHandler : ClientMsgHandler() {
+        private val waitingStats = AtomicReference<CompletableFuture<UserStatsCallback>?>(null)
         private val waiting = AtomicReference<CompletableFuture<CMsgClientStoreUserStatsResponse>?>(null)
 
         override fun handleMsg(packetMsg: IPacketMsg) {
-            if (packetMsg.msgType != EMsg.ClientStoreUserStatsResponse) return
-            val msg = ClientMsgProtobuf<CMsgClientStoreUserStatsResponse.Builder>(
-                CMsgClientStoreUserStatsResponse::class.java, packetMsg,
+            when (packetMsg.msgType) {
+                EMsg.ClientGetUserStatsResponse ->
+                    waitingStats.getAndSet(null)?.complete(UserStatsCallback(packetMsg))
+                EMsg.ClientStoreUserStatsResponse -> {
+                    val msg = ClientMsgProtobuf<CMsgClientStoreUserStatsResponse.Builder>(
+                        CMsgClientStoreUserStatsResponse::class.java, packetMsg,
+                    )
+                    waiting.getAndSet(null)?.complete(msg.body.build())
+                }
+                else -> Unit
+            }
+        }
+
+        /**
+         * The account's stats, with the schema. Not SteamUserStats.getUserStats:
+         * that leaves schema_local_version unset, and Steam then sends no
+         * schema -- so no achievement names, and nothing would ever match.
+         * -1 asks for it whatever we have (we keep none).
+         */
+        fun fetch(steamId: SteamID): UserStatsCallback {
+            val reply = CompletableFuture<UserStatsCallback>()
+            waitingStats.set(reply)
+            val msg = ClientMsgProtobuf<CMsgClientGetUserStats.Builder>(
+                CMsgClientGetUserStats::class.java, EMsg.ClientGetUserStats,
             )
-            waiting.getAndSet(null)?.complete(msg.body.build())
+            msg.sourceJobID = client.getNextJobID()
+            msg.body
+                .setGameId(APP_ID.toLong())
+                .setSteamIdForUser(steamId.convertToUInt64())
+                .setSchemaLocalVersion(-1)
+                .setCrcStats(0)
+            client.send(msg)
+            val cb = try {
+                reply.get(TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            } finally {
+                waitingStats.compareAndSet(reply, null)
+            }
+            if (cb.result != EResult.OK) throw IllegalStateException("reading Steam stats failed: ${cb.result}")
+            return cb
         }
 
         fun store(steamId: SteamID, crcStats: Int, blocks: Map<Int, Int>): CMsgClientStoreUserStatsResponse {
